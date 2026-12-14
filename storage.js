@@ -14,8 +14,37 @@ export async function writeBatch(changes,{remote=false,notify=true}={}){
  if(notify)emitChange({stores:Object.keys(changes),remote});
 }
 export async function load(){const [captures,attachments,reviews,settings,jobs,vectors,topics,syncMeta,syncOutbox,syncConflicts]=await Promise.all(['captures','attachments','reviews','settings','jobs','vectors','topics','syncMeta','syncOutbox','syncConflicts'].map(getAll));return{captures,attachments,reviews,jobs,vectors,topics,syncMeta,syncOutbox,syncConflicts,cloud:settings.find(s=>s.id==='cloud-sync')||{id:'cloud-sync',enabled:false},settings:settings.find(s=>s.id==='preferences')||null}}
-export async function migrate(){const settings=await getAll('settings');if(settings.some(s=>s.id==='legacy-migrated'))return;const raw=localStorage.getItem('echo-memory-v1');if(!raw){await writeBatch({settings:{put:[{id:'legacy-migrated',at:new Date().toISOString()}]}});return}const old=JSON.parse(raw);if(!Array.isArray(old.items))return;const captures=migrateLegacy(old.items);const attachments=[];for(let n=0;n<old.items.length;n++){const i=old.items[n],data=i.fileData||(i.image?.startsWith('data:')?i.image:null);if(!data)continue;const res=await fetch(data);const blob=await res.blob();const attachment={id:uid(),name:i.fileName||'旧版图片',type:blob.type,size:blob.size,blob};attachments.push(attachment);captures[n].attachmentIds.push(attachment.id)}await writeBatch({captures:{put:captures},attachments:{put:attachments},settings:{put:[{id:'legacy-migrated',at:new Date().toISOString()}]}})}
-export function fileToAttachment(file){return{id:uid(),name:file.name,type:file.type||'application/octet-stream',size:file.size,blob:file,createdAt:new Date().toISOString()}}
+export async function migrate(){const settings=await getAll('settings');if(settings.some(s=>s.id==='legacy-migrated'))return;const raw=localStorage.getItem('echo-memory-v1');if(!raw){await writeBatch({settings:{put:[{id:'legacy-migrated',at:new Date().toISOString()}]}});return}const old=JSON.parse(raw);if(!Array.isArray(old.items))return;const captures=migrateLegacy(old.items);const attachments=[];for(let n=0;n<old.items.length;n++){const i=old.items[n],data=i.fileData||(i.image?.startsWith('data:')?i.image:null);if(!data)continue;const blob=attachmentFromData(data);const attachment={id:uid(),name:i.fileName||'旧版图片',type:blob.type,size:blob.size,blob};attachments.push(attachment);captures[n].attachmentIds.push(attachment.id)}await writeBatch({captures:{put:captures},attachments:{put:attachments},settings:{put:[{id:'legacy-migrated',at:new Date().toISOString()}]}})}
+// A browser File may refer to an external file that can change after selection.
+// Read the bytes once, before creating previews, drafts or permanent records.
+export async function fileToAttachment(file){
+  const type=file.type||'application/octet-stream';
+  const blob=new Blob([await file.arrayBuffer()],{type});
+  if(blob.size!==file.size)throw Error('读取文件时原件发生了变化，请重新选择。');
+  return {id:uid(),name:file.name,type,size:blob.size,blob,createdAt:new Date().toISOString()};
+}
+export async function copyAttachments(files){
+  const copies=[];
+  for(const file of files)copies.push(await fileToAttachment(file));
+  return copies;
+}
+// A backup contains inline data. Decode it locally, including in an offline
+// browser whose connect-src disallows data: and blob: fetches.
+export function attachmentFromData(value){
+  if(typeof value!=='string'||!value.startsWith('data:'))throw Error('备份附件格式无效。');
+  const comma=value.indexOf(',');
+  if(comma<5)throw Error('备份附件数据不完整。');
+  const header=value.slice(5,comma);
+  const type=header.replace(/;base64$/i,'')||'application/octet-stream';
+  const raw=value.slice(comma+1);
+  try{
+    if(!/;base64$/i.test(header))return new Blob([decodeURIComponent(raw)],{type});
+    const binary=atob(raw);
+    const bytes=new Uint8Array(binary.length);
+    for(let i=0;i<bytes.length;i++)bytes[i]=binary.charCodeAt(i);
+    return new Blob([bytes],{type});
+  }catch{throw Error('备份附件无法解码，请使用完整的备份文件。')}
+}
 export function blobToData(blob){return new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=()=>reject(r.error);r.readAsDataURL(blob)})}
 export async function exportBackup(state){const attachments=await Promise.all(state.attachments.map(async a=>({id:a.id,name:a.name,type:a.type,size:a.size,extractedText:a.extractedText||'',extraction:a.extraction||null,data:await blobToData(a.blob)})));return{app:'echo',version:3,exportedAt:new Date().toISOString(),captures:state.captures,attachments,reviews:state.reviews,topics:state.topics||[],syncConflicts:state.syncConflicts||[],settings:{...state.settings,ai:state.settings.ai?{...state.settings.ai,enabled:false,autoOrganize:false,autoReview:false,autoIndex:false}:undefined}}}
 // Compare inside the same transaction as applying a remote snapshot. A save in another tab wins the race.
@@ -30,4 +59,31 @@ export async function compareAndWrite(kind,id,expected,changes,guard=()=>true,{r
  for(const [store,{put=[],remove=[]}]of Object.entries(changes)){const target=tx.objectStore(store);put.forEach(value=>target.put(value));remove.forEach(id=>{if(store!=='attachments'||!referenced.has(id))target.delete(id)})}applied=true;
  }catch(error){tx.abort();reject(error)}}})});
  if(applied)emitChange({stores:Object.keys(changes),remote});return applied;
+}
+
+// Compare all affected rows before a multi-record edit or a confirmed restore.
+// Either every selected row is written in this transaction or none is.
+export async function writeChecked(changes, expected){
+  const db=await database(), names=Object.keys(changes);
+  let applied=false;
+  await new Promise((resolve,reject)=>{
+    const tx=db.transaction(names,'readwrite');
+    tx.oncomplete=resolve;
+    tx.onabort=()=>reject(tx.error||Error('资料未写入，请重试。'));
+    const reads=names.flatMap(name=>{
+      const rows=new Map((expected[name]||[]).map(r=>[r.id,r]));
+      return changes[name].put.map(item=>({name,item,before:rows.get(item.id),
+        request:tx.objectStore(name).get(item.id)}));
+    });
+    if(!reads.length){applied=true;return}
+    let remaining=reads.length;
+    for(const {request} of reads)request.onsuccess=()=>{
+      if(--remaining)return;
+      if(reads.some(r=>JSON.stringify(r.request.result)!==JSON.stringify(r.before)))return;
+      for(const {name,item} of reads)tx.objectStore(name).put(item);
+      applied=true;
+    };
+  });
+  if(!applied)throw Error('资料刚刚有更新，未覆盖内容，请重新核对。');
+  emitChange({stores:names,remote:false});
 }
